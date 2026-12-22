@@ -29,7 +29,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 PORT = 8765
 PORTS = range(8765, 8771)   # si un vieux studio garde 8765, on prend le suivant
-VERSION = "2026-12-22b"
+VERSION = "2026-12-22c"
 ICI = Path(__file__).resolve().parent
 FICHIER_JETON = ICI / ".studio_jeton"   # permet a un studio plus recent de fermer l'ancien
 USINE = ICI / "usine.py"
@@ -1871,6 +1871,110 @@ def titres_ia(zone: str, nom: str) -> dict:
         return {"ok": False, "titres": [], "message": f"Qwen ne répond pas ({e.__class__.__name__})"}
 
 
+# ---------- Preparer la publication (rien n'est envoye : Max copie-colle dans YouTube Studio) ----------
+DESCRIPTION_MODELE = ("{accroche}\n\n"
+                      "🍅 Abonne-toi pour ne rater aucune vidéo !\n"
+                      "👍 Un like si tu as rigolé\n\n"
+                      "#DarkTomato #gaming")
+
+
+def _fichier_publication(racine: str) -> Path:
+    return PROJETS / "publication" / (re.sub(r"[^\w\- .]", "_", racine)[:120] + ".json")
+
+
+def infos_publication(zone: str, nom: str) -> dict | None:
+    p = chemin_sur(zone, nom)
+    if not p:
+        return None
+    racine = _racine(p.name)
+    ia = ZONES["shorts"] / f"{racine}_ia.txt"
+    titres, shorts = [], []
+    if ia.exists():
+        texte = ia.read_text(encoding="utf-8", errors="replace")
+        bloc = texte.split("Titres pour la video longue", 1)
+        if len(bloc) == 2:
+            titres = [l.strip()[2:].strip() for l in bloc[1].splitlines() if l.strip().startswith("- ")][:3]
+        shorts = [x.strip() for x in re.findall(r"Titre : (.+)", texte)][:3]
+    try:
+        fiche = json.loads(_fichier_publication(racine).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        fiche = {}
+    srt = next((f for f in (srt_de(p), ZONES["pretes"] / f"{racine}_derush.srt") if f.exists()), None)
+    minis = sorted((ZONES["pretes"] / "Miniatures").glob(f"{glob.escape(racine)}_miniature*.jpg"),
+                   key=lambda f: f.stat().st_mtime, reverse=True)
+    return {"racine": racine, "titres_usine": titres, "titres_shorts": shorts,
+            "titre": str(fiche.get("titre") or (titres[0] if titres else ""))[:100],
+            "description": str(fiche.get("description") or DESCRIPTION_MODELE.format(accroche=""))[:5000],
+            "tags": str(fiche.get("tags") or "DarkTomato, gaming, Warzone, Call of Duty, FR")[:500],
+            "fait": fiche.get("fait") if isinstance(fiche.get("fait"), dict) else {},
+            "srt": srt.name if srt else "", "miniatures": [f.name for f in minis[:6]],
+            "duree": round(sonde(p)["duree"], 1)}
+
+
+def sauve_publication(zone: str, nom: str, d: dict) -> bool:
+    p = chemin_sur(zone, nom)
+    if not p:
+        return False
+    fait = d.get("fait") if isinstance(d.get("fait"), dict) else {}
+    fiche = {"titre": str(d.get("titre", ""))[:100], "description": str(d.get("description", ""))[:5000],
+             "tags": str(d.get("tags", ""))[:500],
+             "fait": {k: bool(v) for k, v in list(fait.items())[:10] if re.fullmatch(r"[a-z]{1,12}", str(k))}}
+    f = _fichier_publication(_racine(p.name))
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.with_suffix(".tmp").write_text(json.dumps(fiche, ensure_ascii=False, indent=1), encoding="utf-8")
+    f.with_suffix(".tmp").replace(f)
+    return True
+
+
+def montre_publication(zone: str, nom: str, quoi: str) -> bool:
+    i = infos_publication(zone, nom)
+    if not i:
+        return False
+    if quoi == "srt" and i["srt"]:
+        cible = ZONES["pretes"] / i["srt"]
+    elif quoi == "mini" and i["miniatures"]:
+        cible = ZONES["pretes"] / "Miniatures" / i["miniatures"][0]
+    elif quoi == "video":
+        cible = chemin_sur(zone, nom)
+    else:
+        return False
+    if not cible or not cible.exists():
+        return False
+    ouvre(cible, montrer=True)
+    return True
+
+
+def textes_publication_ia(zone: str, nom: str) -> dict:
+    """Qwen propose titres, accroche de description et tags (Max choisit et corrige)."""
+    texte = transcription_de(zone, nom)[:8000]
+    if os.environ.get("STUDIO_IA_FAUSSE"):
+        return {"ok": True, "titres": ["Je fais TOP 1 avec un pistolet 😱", "Le pire squad de Warzone", "Ils m'ont trahi..."],
+                "accroche": "Une partie complètement folle sur Warzone !", "tags": "Warzone, TOP 1, DarkTomato"}
+    consigne = ("Tu aides un jeune youtubeur gaming français (chaîne DarkTomato : Call of Duty Warzone, Minecraft) "
+                "à publier sa vidéo. D'après ce qu'il dit dans la vidéo, propose : 3 titres YouTube accrocheurs "
+                "(60 caractères max, 1 emoji au plus, sans mentir sur la vidéo, sans insulte, sans majuscules partout), "
+                "une accroche de description de 2 phrases, et 8 tags séparés par des virgules. "
+                "N'invente rien qui n'est pas dans la vidéo.\n\nCe qu'il dit :\n" + (texte or "(pas de transcription)"))
+    try:
+        libere_ollama()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        corps = {"model": "qwen3.5:9b", "stream": False, "think": False, "keep_alive": 0, "options": {"temperature": 0.7, "num_ctx": 16384},
+                 "format": {"type": "object", "properties": {"titres": {"type": "array", "items": {"type": "string"}},
+                                                             "accroche": {"type": "string"}, "tags": {"type": "string"}},
+                            "required": ["titres", "accroche", "tags"]},
+                 "messages": [{"role": "user", "content": consigne}]}
+        req = urllib.request.Request("http://127.0.0.1:11434/api/chat", data=json.dumps(corps).encode(),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=300) as r:
+            d = json.loads(json.load(r)["message"]["content"])
+        return {"ok": True, "titres": [str(x).strip()[:100] for x in d.get("titres", []) if str(x).strip()][:3],
+                "accroche": str(d.get("accroche", "")).strip()[:500], "tags": str(d.get("tags", "")).strip()[:500]}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "message": f"Qwen ne répond pas ({e.__class__.__name__})"}
+
+
 def _genere_image(idee: str, rapide: bool = False) -> None:
     import random
     try:
@@ -2490,6 +2594,16 @@ class Studio(BaseHTTPRequestHandler):
             ok, msg = demarre_vfx(str(donnees.get("action") or "effet"), str(donnees.get("idee") or ""), duree,
                                   donnees.get("rapide") is True)
             return self._json({"ok": ok, "message": msg})
+        if chemin == "/api/publication":
+            z, n, a = str(donnees.get("zone")), str(donnees.get("nom")), donnees.get("action")
+            if a == "lire":
+                i = infos_publication(z, n)
+                return self._json({"ok": bool(i), "infos": i})
+            if a == "ia":
+                return self._json(textes_publication_ia(z, n))
+            if a == "montrer":
+                return self._json({"ok": montre_publication(z, n, str(donnees.get("quoi")))})
+            return self._json({"ok": sauve_publication(z, n, donnees)})
         if chemin == "/api/titres":
             return self._json(titres_ia(str(donnees.get("zone")), str(donnees.get("nom"))))
         if chemin == "/api/restaurer":
@@ -2787,6 +2901,14 @@ canvas#fete{position:fixed;inset:0;pointer-events:none;z-index:8}
  <div class="compteurs"><div class="pastille"><b id="cShorts">0</b>Shorts prêts</div><div class="pastille"><b id="cRush">0</b>rushs à monter</div><div class="pastille" id="cDisque"></div></div>
 </div>
 <div id="alerte"></div>
+<style>#fondPub input,#fondPub textarea{background:var(--carte2);color:var(--texte);border:1px solid var(--ligne);border-radius:10px;padding:9px 10px;font:inherit;box-sizing:border-box}#fondPub textarea{resize:vertical;line-height:1.45}</style>
+<div id="fondPub" onclick="if(event.target===this)fermePub()" style="position:fixed;inset:0;background:#000b;display:none;align-items:center;justify-content:center;z-index:20">
+ <div style="background:var(--carte);border:1px solid var(--ligne);border-radius:var(--r);padding:20px;width:min(760px,94vw);max-height:92vh;overflow:auto">
+  <h2 style="margin-top:0">📋 Préparer la publication <button class="petit act" onclick="fermePub()">✕</button></h2>
+  <div style="color:var(--doux);margin-bottom:12px">Rien n'est envoyé tout seul : tu copies chaque champ dans YouTube Studio, tu vérifies, et c'est toi qui publies.</div>
+  <div id="pubCorps"></div>
+ </div>
+</div>
 <main>
  <div>
   <section>
@@ -2843,6 +2965,34 @@ function copier(t){navigator.clipboard.writeText(t).then(()=>toast("📋 Copié"
 async function restaurer(n){if(!confirm("Remettre cette vidéo dans « À monter » ?"))return;const r=await post("/api/restaurer",{nom:n});toast(r.message);cleContenu=""}
 function onglet(o){vue=o;cleContenu="";["oS","oL","oP","oA","oI"].forEach((id,i)=>$(id).classList.toggle("actif",["shorts","longues","apublier","archives","ia"][i]===o));rendreContenu()}
 const racine=n=>n.replace(/\.[^.]+$/,"").split(/_(short\d*|derush|ia|youtube|1440p?|monte|miniature\d*)/)[0];
+let PUB=null,PUBZ="",PUBN="",pubMinut=null;
+async function preparePub(z,n){PUBZ=z;PUBN=n;const r=await post("/api/publication",{zone:z,nom:n,action:"lire"});if(!r.ok)return toast("Vidéo introuvable");PUB=r.infos;rendPub();$("fondPub").style.display="flex"}
+function fermePub(){sauvePub();$("fondPub").style.display="none"}
+function sauvePub(){if(!PUB)return;clearTimeout(pubMinut);post("/api/publication",{zone:PUBZ,nom:PUBN,titre:$("pTitre").value,description:$("pDesc").value,tags:$("pTags").value,fait:PUB.fait})}
+function plusTard(){clearTimeout(pubMinut);pubMinut=setTimeout(sauvePub,800)}
+async function copie(id,libelle){const t=$(id).value;try{await navigator.clipboard.writeText(t)}catch(e){$(id).select();document.execCommand("copy")}toast("📋 "+libelle+" copié")}
+function coche(k,b){PUB.fait[k]=b;sauvePub();rendEtapes()}
+const ETAPES=[["video","Vidéo envoyée dans YouTube Studio"],["titre","Titre et description collés"],["mini","Miniature ajoutée"],["srt","Sous-titres importés (Sous-titres > Importer un fichier)"],["verif","Vérifié : public visé, pas d'info perso, musique OK"]];
+function rendEtapes(){$("pEtapes").innerHTML=ETAPES.map(([k,l])=>`<label style="display:block;margin:4px 0"><input type="checkbox" ${PUB.fait[k]?"checked":""} onchange="coche('${k}',this.checked)"> ${l}</label>`).join("")}
+function choixTitre(t){$("pTitre").value=t;$("pNb").textContent=t.length+" / 100";sauvePub()}
+async function iaPub(b){b.disabled=true;b.textContent="⏳ Qwen lit la vidéo…";const r=await post("/api/publication",{zone:PUBZ,nom:PUBN,action:"ia"});b.disabled=false;b.textContent="🤖 Proposer avec l'IA";
+ if(!r.ok)return toast(r.message||"Pas de réponse");$("pIdees").innerHTML=r.titres.map(t=>`<button class="petit" onclick='choixTitre(${JSON.stringify(t)})'>${esc(t)}</button>`).join(" ");
+ if(r.accroche){const d=$("pDesc");if(!d.value.startsWith(r.accroche))d.value=r.accroche+"\n\n"+d.value.replace(/^\s+/,"")}if(r.tags)$("pTags").value=r.tags;sauvePub()}
+function montrePub(q){post("/api/publication",{zone:PUBZ,nom:PUBN,action:"montrer",quoi:q}).then(r=>{if(!r.ok)toast("Fichier introuvable")})}
+function rendPub(){const p=PUB,idees=[...p.titres_usine].map(t=>`<button class="petit" onclick='choixTitre(${JSON.stringify(t)})'>${esc(t)}</button>`).join(" ");
+ $("pubCorps").innerHTML=`<b>Titre</b> <span id="pNb" style="color:var(--doux);font-size:12px">${p.titre.length} / 100</span>
+  <div style="display:flex;gap:6px;margin:6px 0"><input id="pTitre" maxlength="100" value="${esc(p.titre)}" style="flex:1" oninput="$('pNb').textContent=this.value.length+' / 100';plusTard()"><button class="petit" onclick="copie('pTitre','Titre')">📋 Copier</button></div>
+  <div id="pIdees" style="margin-bottom:6px">${idees}</div><button class="petit" onclick="iaPub(this)">🤖 Proposer avec l'IA</button>
+  <div style="margin-top:14px"><b>Description</b> <button class="petit" onclick="copie('pDesc','Description')">📋 Copier</button></div>
+  <textarea id="pDesc" rows="8" style="width:100%;margin-top:6px" oninput="plusTard()">${esc(p.description)}</textarea>
+  <div style="margin-top:10px"><b>Tags</b> <button class="petit" onclick="copie('pTags','Tags')">📋 Copier</button></div>
+  <input id="pTags" maxlength="500" value="${esc(p.tags)}" style="width:100%;margin-top:6px" oninput="plusTard()">
+  <div style="margin-top:14px"><b>Fichiers à envoyer</b><br>
+   <button class="petit" onclick="montrePub('video')">🎬 Montrer la vidéo</button>
+   <button class="petit" onclick="montrePub('mini')" ${p.miniatures.length?"":"disabled title='Fais une miniature dans l’éditeur (bouton Miniature)'"}>🖼 Montrer la miniature${p.miniatures.length?"":" (aucune)"}</button>
+   <button class="petit" onclick="montrePub('srt')" ${p.srt?"":"disabled title='Pas de sous-titres pour cette vidéo'"}>💬 Montrer les sous-titres (.srt)</button></div>
+  <div style="margin-top:14px"><b>Étapes</b><div id="pEtapes"></div></div>
+  <div style="margin-top:14px;display:flex;gap:8px"><a href="https://studio.youtube.com" target="_blank" rel="noopener"><button class="go">▶️ Ouvrir YouTube Studio</button></a></div>`;rendEtapes()}
 async function versPublier(z,n,vers){const r=await post("/api/deplacer",{zone:z,nom:n,vers});toast(r.message||(r.ok?(vers==="apublier"?"📤 Rangée dans « À publier »":"↩️ Remise dans Montées"):"Déplacement impossible"));charger()}
 async function archiver(n){const ra=racine(n);if(!confirm(`Archiver « ${ra} » ?\n\nTout ce qui va avec (rush, montage, sous-titres, Shorts, miniatures, projet) est rangé d'un coup dans un dossier de Vidéos\\Archives, sans copie. Le derush est jeté (l'usine sait le refaire). Bouton « Remonter » pour tout remettre.`))return;
  const r=await post("/api/archiver",{racine:ra});toast(r.ok?"📦 Archivage lancé":r.message);charger()}
@@ -2875,7 +3025,7 @@ function rendreJob(){const j=E.job,st=$("statut");
 function carteVideo(v,z){return`<div class="vid"><video src="${url(z,v.nom)}#t=3" preload="metadata" controls playsinline></video><div class="bas"><div class="nom">${esc(v.nom)}</div>
  <div style="color:var(--doux);font-size:12px;margin-top:2px">${taille(v.taille)} · ${quand(v.date)}</div><div class="boutons">
  <button class="petit go" onclick='edite("${z}",${JSON.stringify(v.nom)})'>✂️ Éditer</button><button class="petit" onclick='ouvrir("${z}",${JSON.stringify(v.nom)})'>Ouvrir</button><button class="petit" onclick='ouvrir("${z}",${JSON.stringify(v.nom)},true)'>📂</button>
- ${z==="apublier"?`<button class="petit" onclick='versPublier("${z}",${JSON.stringify(v.nom)},"pretes")'>↩️ Retirer</button>`:`<button class="petit" onclick='versPublier("${z}",${JSON.stringify(v.nom)},"apublier")'>📤 À publier</button>`}
+ ${z==="apublier"?`<button class="petit go" onclick='preparePub("${z}",${JSON.stringify(v.nom)})'>📋 Préparer la publication</button><button class="petit" onclick='versPublier("${z}",${JSON.stringify(v.nom)},"pretes")'>↩️ Retirer</button>`:`<button class="petit" onclick='versPublier("${z}",${JSON.stringify(v.nom)},"apublier")'>📤 À publier</button>`}
  <button class="petit" title="Ranger dans un zip" onclick='archiver(${JSON.stringify(v.nom)})'>📦</button></div></div></div>`}
 function rendreContenu(){if(!E)return;$("nP").textContent=E.apublier.length||"";const enCours=E.job.etat==="en_cours";let cle=vue+"|"+enCours+"|"+JSON.stringify(vue==="ia"?E.ia.map(i=>i.nom+i.texte.length):E[vue].map(v=>enCours?v.nom:v.nom+v.date));if(cle===cleContenu)return;cleContenu=cle;
  const c=$("contenu");
