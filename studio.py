@@ -29,7 +29,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 PORT = 8765
 PORTS = range(8765, 8771)   # si un vieux studio garde 8765, on prend le suivant
-VERSION = "2026-12-22c"
+VERSION = "2026-12-22d"
 ICI = Path(__file__).resolve().parent
 FICHIER_JETON = ICI / ".studio_jeton"   # permet a un studio plus recent de fermer l'ancien
 USINE = ICI / "usine.py"
@@ -182,9 +182,23 @@ def ajuste_auto(zone: str, nom: str, cible: float, segments: list | None = None)
             tranches.append((t, f, x["vitesse"], k))
             t = f
     notes = [note(a, b) for a, b, _, _ in tranches]
+    ordre = sorted(range(len(tranches)), key=lambda i: notes[i], reverse=True)
+    budget, meilleur = cible, None
+    for _ in range(8):  # les marges autour des morceaux allongent : on resserre le budget jusqu'a tomber sur la cible
+        res = _assemble(tranches, ordre, segs, budget)
+        total_res = sum((x["fin"] - x["debut"]) / x["vitesse"] for x in res)
+        if meilleur is None or abs(total_res - cible) < abs(meilleur[1] - cible):
+            meilleur = (res, total_res)
+        if abs(total_res - cible) <= max(3.0, cible * 0.02):
+            break
+        budget = max(2.0, budget - (total_res - cible))
+    return meilleur[0]
+
+
+def _assemble(tranches: list, ordre: list, segs: list, budget: float) -> list[dict]:
     pris, acc = set(), 0.0
-    for i in sorted(range(len(tranches)), key=lambda i: notes[i], reverse=True):
-        if acc >= cible:
+    for i in ordre:
+        if acc >= budget:
             break
         a, b, v, _ = tranches[i]
         pris.add(i)
@@ -228,21 +242,13 @@ def applique_cibles() -> None:
         segs = ajuste_auto("pretes", finale.name, cible, [{"debut": 0, "fin": info["duree"], "vitesse": 1}])
         if not segs:
             continue
+        # Le fichier n'est plus recoupe ni remplace (on gardait 1 piste son et des sous-titres decales) :
+        # la coupe est posee dans le montage, visible et modifiable dans l'editeur, et faite au clic « A publier ».
         pj.update(segments=segs, cible=cible)
         sauve_projet("pretes", finale.name, pj)
-        c = commande_export("pretes", finale.name)
-        if not c:
-            continue
-        with verrou:
-            travail.update(etat="en_cours", video=f"Coupe à {mm} : {finale.name}", fin=None, code=None, etape=3)
-        _ajoute_ligne(f"✂️ Coupe automatique à {mm} (meilleurs moments au son et à la parole)…")
-        _lance_export(*c, finale)
-        if travail["etat"] in ("fini", "souci"):
-            chemin_projet("pretes", finale.name).unlink(missing_ok=True)  # l'ancien decoupage ne vaut plus pour la video courte
-            for f in PROJETS.glob(f"pretes__{glob.escape(finale.name)}.onde*"):
-                f.unlink(missing_ok=True)
-            menage_caches(_racine(finale.name))
-            _ajoute_ligne(f"✅ {finale.name} ramenée à {mm} (la version longue est remplacée).")
+        fait = sum((x["fin"] - x["debut"]) / x["vitesse"] for x in segs)
+        _ajoute_ligne(f"✂️ {finale.name} : montage ramené à {int(fait // 60)}:{int(fait % 60):02d} pour {mm} visées "
+                      f"(meilleurs moments au son et à la parole). Ouvre-le dans l'éditeur pour vérifier.")
 
 
 def _execute(cmd: list[str], dossier: Path) -> None:
@@ -1226,7 +1232,7 @@ def commande_export(zone: str, nom: str, short: dict | None = None, publication:
     entrees_hab = []
     morceaux_v, morceaux_a = [], []
     k_hab = 1 + len([x for x in entrees_calques + entrees_booms + entree_son if x == "-i"])
-    for clip in (intro, "principal", outro):
+    for clip in ((intro, "principal", outro) if (intro or outro) else ()):
         if clip is None:
             continue
         if clip == "principal":
@@ -1463,10 +1469,20 @@ def demarre_publication(nom: str) -> tuple[bool, str]:
     p = chemin_sur("pretes", nom)
     if not p or not p.stem.endswith("_derush"):
         return False, "Vidéo introuvable."
+    pj, info = charge_projet("pretes", nom)
+    note_cible = ""
+    if pj.get("cible"):
+        garde = sum((x["fin"] - x["debut"]) / x["vitesse"] for x in pj["segments"])
+        if garde > pj["cible"] * 1.10 + 5:  # duree visee pas encore appliquee : on l'applique (sur ses coupes a lui)
+            segs = ajuste_auto("pretes", nom, pj["cible"], pj["segments"])
+            if segs:
+                pj["segments"] = segs
+                sauve_projet("pretes", nom, pj)
+                fait = sum((x["fin"] - x["debut"]) / x["vitesse"] for x in segs)
+                note_cible = f" Durée visée appliquée : {int(fait // 60)}:{int(fait % 60):02d}."
     c = commande_export("pretes", nom, publication=True, habiller=True)
     if not c:
         return False, "Rien à exporter."
-    pj, info = charge_projet("pretes", nom)
     h = info["hauteur"] if pj["export"] == "source" else int(pj["export"])
     finale = ZONES["apublier"] / f"{p.stem[:-len('_derush')]}_youtube_{h}p.mp4"
     with verrou:
@@ -1476,7 +1492,7 @@ def demarre_publication(nom: str) -> tuple[bool, str]:
                        fin=None, code=None, etape=0, lignes=[])
     ZONES["apublier"].mkdir(parents=True, exist_ok=True)
     threading.Thread(target=_publie, args=(p, *c, finale), daemon=True).start()
-    return True, "📤 Je fabrique la version YouTube (avec ton montage), puis je la range dans « À publier »."
+    return True, "📤 Je fabrique la version YouTube (avec ton montage), puis je la range dans « À publier »." + note_cible
 
 
 def _racine(nom: str) -> str:
@@ -3004,8 +3020,8 @@ function bloque(){return(E.verifs||[]).some(x=>!x.ok&&x.bloquant)}
 let voirMontes=false;
 const mmss=t=>t?Math.floor(t/60)+":"+String(Math.round(t%60)).padStart(2,"0"):"";
 function litMmss(x){x=String(x||"").trim();if(!x)return 0;const p=x.split(/[:h]/).map(Number);if(p.some(isNaN))return NaN;return p.length>1?p[0]*60+p[1]:p[0]*60}
-async function cibleRush(nom,txt){const c=litMmss(txt);if(isNaN(c))return toast("Écris la durée comme 8:00");
- await post("/api/cible",{nom,cible:c});toast(c?`⏱ Après le montage, la vidéo sera coupée à ${mmss(c)}`:"Durée visée retirée")}
+async function cibleRush(nom,txt){const c=litMmss(txt);if(isNaN(c)||(c&&c<10))return toast("Écris la durée voulue, par ex. 8 ou 8:00 (= 8 minutes)");
+ await post("/api/cible",{nom,cible:c});toast(c?`⏱ Après le montage, le montage sera ramené à ${mmss(c)} (modifiable dans l'éditeur)`:"Durée visée retirée")}
 function rendreRushs(){const tous=E.amonter,montes=tous.filter(r=>r.monte),l=voirMontes?tous:tous.filter(r=>!r.monte);$("cRush").textContent=tous.length-montes.length;
  const occupe=E.job.etat==="en_cours"||bloque();$("toutMonter").disabled=occupe||!l.some(r=>!r.monte);
  $("rushs").innerHTML=(l.length?l.map(r=>`<div class="rush"><div style="font-size:26px">🎮</div><div><div class="nom">${esc(r.nom)}${r.monte?'<span class="etiq">✓ monté</span>':""}</div>
@@ -3159,7 +3175,7 @@ text-shadow:0 0 3px #000,1px 1px 0 #000,-1px -1px 0 #000,1px -1px 0 #000,-1px 1p
  <h1>✂️ Éditeur</h1><div class="nom" id="nom"></div>
  <div class="duree" title="Durée de la vidéo finale">
   <span>Finale</span><b id="dFinale">0:00</b><span class="jauge"><i id="jauge"></i></span>
-  <span>visée</span><input id="cible" placeholder="ex. 8:00" onchange="changeCible()">
+  <span>visée</span><input id="cible" placeholder="ex. 8 (minutes)" title="Durée finale voulue : 8 = 8 minutes. Les meilleurs moments sont gardés tout de suite (↶ pour annuler)." onchange="changeCible()">
   <button onclick="ajusterIA()" title="Garde les meilleurs moments (son, cris, kills, parole) jusqu'à la durée visée">🎯 Ajuster</button>
  </div>
  <button onclick="effetsAuto()" title="L'IA place toute seule les effets aux meilleurs moments">🪄 Effets auto</button>
@@ -3621,7 +3637,10 @@ function panneau(){const p=$("panneau"),e=P.effets.find(x=>x.id===choisi),sg=P.s
 function regle(k,val){const e=P.effets.find(x=>x.id===choisi);if(!e)return;modifie(()=>{e[k]=val})}
 function supprimeEffet(){modifie(()=>{P.effets=P.effets.filter(x=>x.id!==choisi)});choisi=null;dessine()}
 // ---------- duree visee
-function changeCible(){const c=lit($("cible").value);if(isNaN(c))return toast("Écris par ex. 8:00");modifie(()=>{P.cible=c})}
+function litCible(x){x=String(x||"").trim().replace(",",".");if(!x)return 0;if(/^\d+(\.\d+)?$/.test(x))return Math.round(parseFloat(x)*60);const p=x.split(/[:h]/).map(Number);if(p.some(isNaN))return NaN;return p.length===3?p[0]*3600+p[1]*60+p[2]:p[0]*60+p[1]}
+async function changeCible(){const c=litCible($("cible").value);if(isNaN(c)||(c&&c<10))return toast("Écris la durée voulue, par ex. 8 ou 8:00 (= 8 minutes)");
+ modifie(()=>{P.cible=c});if(!c)return toast("Durée visée retirée");$("cible").value=hms(c);
+ if(dureeFinale()>c+2)await ajusterIA();else toast(`🎯 Durée visée ${hms(c)} : la vidéo fait déjà ${hms(dureeFinale())}`)}
 async function ajusterIA(){if(!P.cible)return toast("Indique d'abord la durée visée");
  const r=await post("/api/ajuster",{zone:ZONE,nom:NOM,cible:P.cible,projet:P});if(!r.ok||!r.segments.length)return toast(r.message||"Rien à couper");
  modifie(()=>{P.segments=r.segments});toast(`🎯 Ramenée à ${hms(dureeFinale())} : les meilleurs moments au son sont gardés (↶ pour annuler)`)}
