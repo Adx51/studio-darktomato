@@ -29,7 +29,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 PORT = 8765
 PORTS = range(8765, 8771)   # si un vieux studio garde 8765, on prend le suivant
-VERSION = "2026-12-22a"
+VERSION = "2026-12-22b"
 ICI = Path(__file__).resolve().parent
 FICHIER_JETON = ICI / ".studio_jeton"   # permet a un studio plus recent de fermer l'ancien
 USINE = ICI / "usine.py"

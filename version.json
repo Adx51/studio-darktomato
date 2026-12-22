@@ -1,9 +1,9 @@
 {
- "version": "2026-12-22a",
- "notes": "Mises à jour automatiques du studio",
+ "version": "2026-12-22b",
+ "notes": "Test de la mise à jour au bouton (rien ne change dans le studio)",
  "fichiers": {
   "studio.py": {
-   "sha256": "da188b7c88a076262b774d5d5947f1e7adb5e472fda259b1a9b2ed59cfa9d844",
+   "sha256": "5347b24c4fd00ea41c4269e567a74066941e80c189df8210cc92bba22d037b7c",
    "taille": 239019
   },
   "emoji3d.json": {
