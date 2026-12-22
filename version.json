@@ -1,0 +1,14 @@
+{
+ "version": "2026-12-22a",
+ "notes": "Mises à jour automatiques du studio",
+ "fichiers": {
+  "studio.py": {
+   "sha256": "da188b7c88a076262b774d5d5947f1e7adb5e472fda259b1a9b2ed59cfa9d844",
+   "taille": 239019
+  },
+  "emoji3d.json": {
+   "sha256": "9d26907c9fa4351317d15ab5fa7abb5ad593632550f1582a8175d4bac954ea4c",
+   "taille": 79085
+  }
+ }
+}
