@@ -29,7 +29,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 PORT = 8765
 PORTS = range(8765, 8771)   # si un vieux studio garde 8765, on prend le suivant
-VERSION = "2026-12-22d"
+VERSION = "2026-12-22e"
 ICI = Path(__file__).resolve().parent
 FICHIER_JETON = ICI / ".studio_jeton"   # permet a un studio plus recent de fermer l'ancien
 USINE = ICI / "usine.py"
@@ -147,75 +147,246 @@ def ecrit_cibles(d: dict) -> None:
     _cibles_fichier().write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
 
 
-def ajuste_auto(zone: str, nom: str, cible: float, segments: list | None = None) -> list[dict] | None:
-    """Ramene la video a ~cible secondes : tranches de 2 s notees au son (cris, tirs) et a la parole,
-    les meilleures gardees dans l'ordre, voisines recollees. Deterministe, instantane, annulable."""
+PAS_SON = 0.25          # analyse du son par tranches de 0,25 s
+AVANT_FORT, APRES_FORT = 8.0, 5.0   # un moment = ce qui amene l'action (8 s) + la reaction (5 s)
+REACTIONS = re.compile(r"\b(non+|oh+|wa+h?|wo+w|ouf|aïe|mdr|ptdr|haha\w*|putain|purée|incroyable|abusé|"
+                       r"impossible|allez+|let'?s go|gagné|mort|tué|sauvé|au secours|attention|cours|fuis)\b", re.I)
+
+
+def niveaux(zone: str, nom: str, piste: int) -> list[float]:
+    """Volume (dB) d'une piste par tranche de 0,25 s, sur la bande de la voix et des tirs (120 Hz - 4 kHz)."""
+    import math
+    import operator
+    p = chemin_sur(zone, nom)
+    if not p:
+        return []
+    son = source_son(p)
+    cache = PROJETS / f"{zone}__{nom}{'.d' if son != p else ''}.onde{piste}db.json"
+    try:
+        if cache.stat().st_mtime >= max(p.stat().st_mtime, son.stat().st_mtime):
+            return json.loads(cache.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    r = subprocess.run(["ffmpeg", "-v", "error", "-i", str(son), "-map", f"0:a:{piste}", "-af", "highpass=f=120",
+                        "-ac", "1", "-ar", "8000", "-f", "s16le", "-"], capture_output=True,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    ech = memoryview(r.stdout[:len(r.stdout) // 2 * 2]).cast("h") if len(r.stdout) >= 2 else []
+    t = int(8000 * PAS_SON)
+    res = []
+    for i in range(0, len(ech) - t + 1, t):
+        bloc = ech[i:i + t]
+        res.append(round(20 * math.log10((sum(map(operator.mul, bloc, bloc)) / t) ** 0.5 / 32768 + 1e-5), 1))
+    if res:
+        PROJETS.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps(res), encoding="utf-8")
+    return res
+
+
+def _centile(vals: list[float], q: float) -> float:
+    v = sorted(vals)
+    return v[min(len(v) - 1, max(0, int(len(v) * q)))] if v else 0.0
+
+
+def analyse_son(zone: str, nom: str) -> dict | None:
+    """Interet de chaque tranche (la voix de Max d'abord, le jeu ensuite) et endroits ou couper sans hacher une phrase."""
     ch = charge_projet(zone, nom)
     if not ch:
         return None
-    pj, info = ch
-    duree = info["duree"] or 1
-    segs = segments or pj["segments"]
-    total = sum((x["fin"] - x["debut"]) / x["vitesse"] for x in segs)
-    if total <= cible + 1:
-        return segs
-    env = onde(zone, nom, 0) or []
-    parole = []
-    srt = srt_de(chemin_sur(zone, nom))
-    if srt.exists():
-        for b in lit_soustitres(zone, nom) or []:
-            parole.append((b["debut"], b["fin"], len(str(b["texte"]).split())))
-    def note(a, b):
-        if env:
-            i0, i1 = int(a / duree * len(env)), max(int(a / duree * len(env)) + 1, int(b / duree * len(env)))
-            v = env[i0:i1] or [0]
-            fort, moyen = max(v), sum(v) / len(v)
-        else:
-            fort = moyen = 0
-        mots = sum(n * max(0, min(b, f) - max(a, d)) / max(0.1, f - d) for d, f, n in parole)
-        return 0.5 * fort + 0.35 * moyen + 0.15 * min(1, mots / (b - a) / 2)
-    tranches = []  # (debut, fin, vitesse, index du segment)
+    info = ch[1]
+    n_p = info.get("pistes", 0)
+    if not n_p:
+        return None
+    voix = niveaux(zone, nom, 1 if n_p >= 2 else 0)
+    jeu = niveaux(zone, nom, 2) if n_p >= 3 else niveaux(zone, nom, 0)
+    n = min(len(voix), len(jeu))
+    if n < 8:
+        return None
+    voix, jeu = voix[:n], jeu[:n]
+    bas, haut = _centile(voix, 0.05), _centile(voix, 0.95)
+    seuil = max(-55.0, min(bas + 12, (bas + haut) / 2))
+    parle = [x > seuil for x in voix]
+
+    def force(vals: list[float], ref: list[float]) -> list[float]:
+        m, h = _centile(ref, 0.5), _centile(ref, 0.98)
+        return [max(0.0, min(1.0, (x - m) / (h - m))) if h - m >= 3 else 0.0 for x in vals]
+    cri = force(voix, [x for x, q in zip(voix, parle) if q] or voix)
+    fort = force(jeu, jeu)
+    note = [0.55 * (c if q else 0) + 0.15 * q + 0.15 * f + 0.15 * c * f for c, q, f in zip(cri, parle, fort)]
+    for b in lit_soustitres(zone, nom) or []:   # un mot de reaction (« non ! », « incroyable »...) compte aussi
+        if REACTIONS.search(str(b["texte"])):
+            for i in range(int(b["debut"] / PAS_SON), min(n, int(b["fin"] / PAS_SON) + 1)):
+                note[i] += 0.2
+    cumul = [0.0]
+    for x in note:
+        cumul.append(cumul[-1] + x)
+    lisse = [(cumul[min(n, i + 7)] - cumul[max(0, i - 6)]) / (min(n, i + 7) - max(0, i - 6)) for i in range(n)]
+    # Points de coupe : milieu des silences du micro (0,5 s et plus) ; un long silence peut etre enleve
+    points, i = [], 0
+    while i < n:
+        if parle[i]:
+            i += 1
+            continue
+        k = i
+        while k < n and not parle[k]:
+            k += 1
+        if k - i >= 5:
+            points += [(i + 2) * PAS_SON, (k - 1) * PAS_SON]
+        elif k - i >= 2:
+            points.append((i + k) / 2 * PAS_SON)
+        i = k
+    return {"note": note, "lisse": lisse, "voix": voix, "points": points, "duree": info["duree"] or n * PAS_SON}
+
+
+def _atomes(an: dict, segs: list[dict]) -> list[dict]:
+    """Petits blocs insecables (une phrase, ou un silence) dans les passages gardes par Max."""
+    atomes = []
     for k, x in enumerate(segs):
-        t = x["debut"]
-        while t < x["fin"] - 0.5:
-            f = min(x["fin"], t + 2.0)
-            tranches.append((t, f, x["vitesse"], k))
-            t = f
-    notes = [note(a, b) for a, b, _, _ in tranches]
-    ordre = sorted(range(len(tranches)), key=lambda i: notes[i], reverse=True)
-    budget, meilleur = cible, None
-    for _ in range(8):  # les marges autour des morceaux allongent : on resserre le budget jusqu'a tomber sur la cible
-        res = _assemble(tranches, ordre, segs, budget)
-        total_res = sum((x["fin"] - x["debut"]) / x["vitesse"] for x in res)
-        if meilleur is None or abs(total_res - cible) < abs(meilleur[1] - cible):
-            meilleur = (res, total_res)
-        if abs(total_res - cible) <= max(3.0, cible * 0.02):
-            break
-        budget = max(2.0, budget - (total_res - cible))
-    return meilleur[0]
+        bords = [x["debut"]] + [t for t in an["points"] if x["debut"] + 0.4 < t < x["fin"] - 0.4] + [x["fin"]]
+        i = 0
+        while i < len(bords) - 1:   # Max parle sans respirer plus de 15 s : on coupe au creux de sa voix
+            a, b = bords[i], bords[i + 1]
+            if b - a > 15:
+                i0, i1 = int((a + 5) / PAS_SON), int(min(b - 3, a + 13) / PAS_SON)
+                zone_v = an["voix"][i0:i1]
+                if zone_v:
+                    bords.insert(i + 1, (i0 + zone_v.index(min(zone_v)) + 0.5) * PAS_SON)
+            i += 1
+        for a, b in zip(bords, bords[1:]):
+            bloc = an["note"][int(a / PAS_SON):max(int(a / PAS_SON) + 1, int(b / PAS_SON))] or [0]
+            atomes.append({"debut": a, "fin": b, "vitesse": x["vitesse"], "k": k,
+                           "d": (b - a) / x["vitesse"], "note": sum(bloc) / len(bloc)})
+    return atomes
 
 
-def _assemble(tranches: list, ordre: list, segs: list, budget: float) -> list[dict]:
-    pris, acc = set(), 0.0
-    for i in ordre:
-        if acc >= budget:
+def ajuste_auto(zone: str, nom: str, cible: float, segments: list | None = None) -> list[dict] | None:
+    """Ramene la video a ~cible secondes en gardant des MOMENTS entiers (ce qui amene, l'action, la reaction),
+    coupes dans les silences de Max. Deterministe, sans IA, annulable."""
+    ch = charge_projet(zone, nom)
+    if not ch:
+        return None
+    segs = segments or ch[0]["segments"]
+    if sum((x["fin"] - x["debut"]) / x["vitesse"] for x in segs) <= cible + 1:
+        return segs
+    an = analyse_son(zone, nom)
+    if not an:
+        return None
+    at = _atomes(an, segs)
+    if not at:
+        return None
+    ou = {}   # tranche de son -> bloc
+    for i, a in enumerate(at):
+        for t in range(int(a["debut"] / PAS_SON), int(a["fin"] / PAS_SON) + 1):
+            ou.setdefault(t, i)
+    pris: set[int] = set()
+
+    def total() -> float:
+        return sum(at[i]["d"] for i in pris)
+
+    def suites() -> list[list[int]]:
+        r: list[list[int]] = []
+        for i in sorted(pris):
+            if r and r[-1][-1] == i - 1:
+                r[-1].append(i)
+            else:
+                r.append([i])
+        return r
+    for t in sorted(range(len(an["lisse"])), key=lambda t: an["lisse"][t], reverse=True):
+        i = ou.get(t)
+        if i is None or i in pris:
+            continue
+        neufs, avant, apres = {i}, 0.0, 0.0
+        g = d = i
+        while g > 0 and avant < AVANT_FORT - (t * PAS_SON - at[i]["debut"]):
+            g -= 1
+            avant += at[g]["d"]
+            neufs.add(g)
+        while d < len(at) - 1 and apres < APRES_FORT - (at[i]["fin"] - t * PAS_SON):
+            d += 1
+            apres += at[d]["d"]
+            neufs.add(d)
+        pris |= neufs
+        r = suites()
+        for x, y in zip(r, r[1:]):   # un trou de moins de 4 s entre deux moments : autant ne pas couper
+            trou = range(x[-1] + 1, y[0])
+            if sum(at[q]["d"] for q in trou) < 4:
+                pris.update(trou)
+        if total() >= cible:
             break
-        a, b, v, _ = tranches[i]
-        pris.add(i)
-        acc += (b - a) / v
-    sortie = []
+    marge = max(3.0, cible * 0.02)
+    while total() > cible + marge:   # trop long : on rogne le moins bon bord d'un moment, sans le reduire a une miette
+        exces = total() - cible
+        choix = []
+        for r in suites():
+            dr = sum(at[i]["d"] for i in r)
+            for i in {r[0], r[-1]}:
+                if at[i]["d"] <= exces + marge and dr - at[i]["d"] >= 8:
+                    choix.append((at[i]["note"], [i]))
+            if dr <= exces + marge:
+                choix.append((sum(at[i]["note"] * at[i]["d"] for i in r) / dr, r))
+        if not choix:
+            break
+        pris -= set(min(choix, key=lambda c: c[0])[1])
+    sortie: list[dict] = []
     for i in sorted(pris):
-        a, b, v, k = tranches[i]
-        if sortie and sortie[-1]["k"] == k and abs(sortie[-1]["fin"] - a) < 0.01:
-            sortie[-1]["fin"] = b
+        a = at[i]
+        if sortie and sortie[-1]["k"] == a["k"] and abs(sortie[-1]["fin"] - a["debut"]) < 0.01:
+            sortie[-1]["fin"] = a["fin"]
         else:
-            sortie.append({"debut": a, "fin": b, "vitesse": v, "k": k})
-    for j, x in enumerate(sortie):  # un petit souffle autour de chaque morceau garde, sans chevauchement
-        mere = segs[x["k"]]
-        bas = max(mere["debut"], sortie[j - 1]["fin"] if j else 0)
-        x["debut"] = round(max(bas, x["debut"] - 0.25), 3)
-        x["fin"] = round(min(mere["fin"], x["fin"] + 0.25), 3)
-    return [{"debut": x["debut"], "fin": x["fin"], "vitesse": x["vitesse"]} for x in sortie if x["fin"] - x["debut"] > 0.3]
+            sortie.append({x: a[x] for x in ("debut", "fin", "vitesse", "k")})
+    return [{"debut": round(x["debut"], 3), "fin": round(x["fin"], 3), "vitesse": x["vitesse"]} for x in sortie]
+
+
+def trouve_accroche(zone: str, nom: str, segments: list | None = None) -> dict | None:
+    """Le meilleur extrait de 4 a 10 s (pas dans le tout debut) pour ouvrir la video."""
+    ch = charge_projet(zone, nom)
+    an = analyse_son(zone, nom) if ch else None
+    if not an:
+        return None
+    at = _atomes(an, segments or ch[0]["segments"])
+    tout = sum(a["d"] for a in at)
+    meilleur, passe = None, 0.0
+    for i, a in enumerate(at):
+        debut_ok = passe >= min(60.0, tout * 0.15)
+        passe += a["d"]
+        if not debut_ok:
+            continue
+        fin = a["fin"]
+        for b in at[i:]:
+            if b["k"] != a["k"] or b["fin"] - a["debut"] > 10:
+                break
+            fin = b["fin"]
+            if fin - a["debut"] >= 4:
+                bloc = an["note"][int(a["debut"] / PAS_SON):int(fin / PAS_SON)] or [0]
+                n = sum(bloc) / len(bloc) + 0.5 * max(an["lisse"][int(a["debut"] / PAS_SON):int(fin / PAS_SON)] or [0])
+                if meilleur is None or n > meilleur[0]:
+                    meilleur = (n, a["debut"], fin)
+    if not meilleur:
+        return None
+    return {"debut": round(meilleur[1], 3), "fin": round(meilleur[2], 3)}
+
+
+def duree_montage(pj: dict) -> float:
+    acc = pj.get("accroche")
+    return sum((x["fin"] - x["debut"]) / x["vitesse"] for x in pj["segments"]) + (acc["fin"] - acc["debut"] if acc else 0)
+
+
+def srt_du_montage(zone: str, nom: str, pj: dict) -> str:
+    """Sous-titres recales sur la video finale (coupes, vitesse, accroche et intro comprises)."""
+    acc = pj.get("accroche")
+    intro = habillage_de(pj)[0]
+    blocs, t = [], 0.0
+    st = lit_soustitres(zone, nom) or []
+    morceaux = ([dict(acc, vitesse=1)] if acc else []) + [None] + pj["segments"]
+    for x in morceaux:
+        if x is None:
+            t += sonde(intro)["duree"] if intro else 0
+            continue
+        for b in st:
+            a, f = max(b["debut"], x["debut"]), min(b["fin"], x["fin"])
+            if f - a >= 0.15:
+                blocs.append((t + (a - x["debut"]) / x["vitesse"], t + (f - x["debut"]) / x["vitesse"], b["texte"]))
+        t += (x["fin"] - x["debut"]) / x["vitesse"]
+    return "\n\n".join(f"{i}\n{_srt_ecrit(a)} --> {_srt_ecrit(f)}\n{x}" for i, (a, f, x) in enumerate(blocs, 1)) + ("\n" if blocs else "")
 
 
 def applique_cibles() -> None:
@@ -248,7 +419,7 @@ def applique_cibles() -> None:
         sauve_projet("pretes", finale.name, pj)
         fait = sum((x["fin"] - x["debut"]) / x["vitesse"] for x in segs)
         _ajoute_ligne(f"✂️ {finale.name} : montage ramené à {int(fait // 60)}:{int(fait % 60):02d} pour {mm} visées "
-                      f"(meilleurs moments au son et à la parole). Ouvre-le dans l'éditeur pour vérifier.")
+                      f"(moments entiers, là où tu réagis le plus). Ouvre-le dans l'éditeur pour vérifier.")
 
 
 def _execute(cmd: list[str], dossier: Path) -> None:
@@ -437,10 +608,17 @@ def valide_projet(pj: dict, info: dict) -> dict:
     elif len(pistes) == 2 and not pj.get("pistes"):
         pistes[1]["muet"] = True  # piste 2 = micro seul, deja contenu dans la piste 1 (Streamlabs de Max)
     return {"version": 1, "segments": propres, "effets": effets, "pistes": pistes, "pistes_v": 2,
-            "cible": round(_nombre(pj.get("cible"), 0, 36000, 0), 1),
+            "cible": round(_nombre(pj.get("cible"), 0, 36000, 0), 1), "accroche": _accroche(pj.get("accroche"), duree),
             "export": pj.get("export") if pj.get("export") in ("1440", "1080", "source") else "1440",
             "incruster": bool(pj.get("incruster")), "voirSt": pj.get("voirSt", True) is not False,
             "intro": _habillage(pj.get("intro")), "outro": _habillage(pj.get("outro"))}
+
+
+def _accroche(x, duree: float) -> dict | None:
+    if not isinstance(x, dict):
+        return None
+    a, b = _nombre(x.get("debut"), 0, duree, 0), _nombre(x.get("fin"), 0, duree, 0)
+    return {"debut": round(a, 3), "fin": round(b, 3)} if 1 <= b - a <= 20 else None
 
 
 def _habillage(x) -> str | None:
@@ -982,18 +1160,51 @@ def sauve_miniature(zone: str, nom: str, b64: str) -> str | None:
 
 
 def pics_forts(zone: str, nom: str, duree: float, n: int = 15) -> str:
-    o = onde(zone, nom, 0) or []
-    if not o or duree <= 0:
+    try:
+        an = analyse_son(zone, nom)
+    except Exception:  # noqa: BLE001
+        an = None
+    if not an:
         return "(inconnus)"
-    ordre = sorted(range(len(o)), key=lambda i: o[i], reverse=True)
+    o = an["lisse"]
     pris: list[float] = []
-    for i in ordre:
-        t = i / len(o) * duree
+    for i in sorted(range(len(o)), key=lambda i: o[i], reverse=True):
+        t = i * PAS_SON
         if all(abs(t - p) > 8 for p in pris):
             pris.append(t)
         if len(pris) >= n:
             break
     return ", ".join(f"{t:.1f}" for t in sorted(pris))
+
+
+def texte_pour_titres(zone: str, nom: str, limite: int = 24000) -> str:
+    """Ce que Max dit dans TOUTE la video, en lignes « m:ss texte », avec les moments ou il reagit le plus."""
+    a, b, z, n = 0.0, 1e9, zone, nom
+    if zone == "shorts":
+        i = info_short_usine(nom)
+        if not i:
+            return ""
+        z, n, a, b = "pretes", i["derush"], i["debut"], i["fin"]
+    lignes: list[list] = []
+    for x in lit_soustitres(z, n) or []:
+        if x["fin"] <= a or x["debut"] >= b:
+            continue
+        if lignes and x["debut"] - lignes[-1][0] < 20:
+            lignes[-1][1] += " " + x["texte"]
+        else:
+            lignes.append([x["debut"], x["texte"]])
+    if not lignes:
+        return ""
+    txt = [f"{int(t // 60)}:{int(t % 60):02d} {x}" for t, x in lignes]
+    trop = sum(len(x) + 1 for x in txt) / limite
+    if trop > 1:  # tres longue video : on raccourcit chaque ligne, jamais la fin de la video
+        txt = [x[:max(20, int(len(x) / trop))] for x in txt]
+    if zone != "shorts":
+        forts = pics_forts(z, n, 0, 8)
+        if forts[0] != "(":
+            txt.append("Moments où il réagit le plus fort : " + ", ".join(
+                f"{int(float(t) // 60)}:{int(float(t) % 60):02d}" for t in forts.split(", ")))
+    return "\n".join(txt)
 
 
 def police() -> str:
@@ -1028,6 +1239,9 @@ def commande_export(zone: str, nom: str, short: dict | None = None, publication:
         segs = [dict(x, debut=max(x["debut"], a), fin=min(x["fin"], b)) for x in segs if x["fin"] > a + 0.05 and x["debut"] < b - 0.05]
     if not segs:
         return None
+    accroche = pj.get("accroche") if habiller and not short else None
+    if accroche:  # l'accroche est un morceau de plus, lu en premier (effets et sous-titres compris)
+        segs = [dict(accroche, vitesse=1)] + segs
     W, H, fps = info["largeur"], info["hauteur"], info["fps"]
     travail_dir = PROJETS / "_export"
     travail_dir.mkdir(parents=True, exist_ok=True)
@@ -1226,19 +1440,28 @@ def commande_export(zone: str, nom: str, short: dict | None = None, publication:
             paires += f"[v{i}][a{i}]"
         else:
             paires += f"[v{i}]"
+        if accroche and i == 0:
+            paires = ""   # elle passe avant l'intro : assemblee plus bas
+    if accroche:
+        n -= 1
+        df = max(0.1, accroche["fin"] - accroche["debut"] - 0.25)
+        filtres.append(f"[v0]fade=t=out:st={df:.3f}:d=0.25[vacc]")
+        if info["audio"]:
+            filtres.append(f"[a0]afade=t=out:st={df:.3f}:d=0.25[aacc]")
     filtres.append(f"{paires}concat=n={n}:v=1:a={1 if info['audio'] else 0}[vmain]" + ("[amain]" if info["audio"] else ""))
     # Intro et outro de Max : de vrais bouts de video colles avant et apres (pas dans un Short)
     intro, outro = habillage_de(pj) if habiller and not short else (None, None)
     entrees_hab = []
     morceaux_v, morceaux_a = [], []
     k_hab = 1 + len([x for x in entrees_calques + entrees_booms + entree_son if x == "-i"])
-    for clip in ((intro, "principal", outro) if (intro or outro) else ()):
+    for clip in (("accroche" if accroche else None, intro, "principal", outro) if (intro or outro or accroche) else ()):
         if clip is None:
             continue
-        if clip == "principal":
-            filtres.append(f"[vmain]fps={fps:g},format=yuv420p,setsar=1[hv{len(morceaux_v)}]")
+        if clip in ("principal", "accroche"):
+            q = "main" if clip == "principal" else "acc"
+            filtres.append(f"[v{q}]fps={fps:g},format=yuv420p,setsar=1[hv{len(morceaux_v)}]")
             if info["audio"]:
-                filtres.append(f"[amain]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[ha{len(morceaux_a)}]")
+                filtres.append(f"[a{q}]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[ha{len(morceaux_a)}]")
         else:
             ic = sonde(clip)
             entrees_hab += ["-i", str(clip)]
@@ -1254,7 +1477,7 @@ def commande_export(zone: str, nom: str, short: dict | None = None, publication:
         morceaux_v.append(f"[hv{len(morceaux_v)}]")
         if info["audio"]:
             morceaux_a.append(f"[ha{len(morceaux_a)}]")
-    if entrees_hab:
+    if morceaux_v:
         nh = len(morceaux_v)
         filtres.append("".join(v + (morceaux_a[i] if info["audio"] else "") for i, v in enumerate(morceaux_v))
                        + f"concat=n={nh}:v=1:a={1 if info['audio'] else 0}[vcat]" + ("[aall]" if info["audio"] else ""))
@@ -1433,10 +1656,14 @@ def nettoie_doublons() -> int:
             continue
         try:
             pj_y, pj_d = chemin_projet("pretes", y.name), chemin_projet("pretes", derush.name)
-            if pj_y.exists() and not pj_d.exists():
+            # version raccourcie (coupes, accroche, intro) : son decoupage et ses sous-titres ne valent rien pour le derush
+            meme = abs(sonde(y)["duree"] - sonde(derush)["duree"]) <= 2
+            if meme and pj_y.exists() and not pj_d.exists():
                 os.replace(pj_y, pj_d)   # meme duree, meme decoupage : le travail de Max est garde
             srt_y, srt_d = y.with_suffix(".srt"), derush.with_suffix(".srt")
-            if srt_y.exists():
+            if srt_y.exists() and not meme:
+                srt_y.unlink()
+            elif srt_y.exists():
                 if srt_d.exists() and not derush.with_suffix(".srt.orig").exists():
                     shutil.copyfile(srt_d, derush.with_suffix(".srt.orig"))
                 os.replace(srt_y, srt_d)
@@ -1452,9 +1679,12 @@ def nettoie_doublons() -> int:
     return n
 
 
-def _publie(derush: Path, cmds: list, dossier: Path, sortie: Path, finale: Path) -> None:
+def _publie(derush: Path, cmds: list, dossier: Path, sortie: Path, finale: Path, srt: str = "") -> None:
     _lance_export(cmds, dossier, sortie, finale)
     if travail["etat"] in ("fini", "souci") and finale.is_file():
+        finale.with_suffix(".srt").unlink(missing_ok=True)
+        if srt:  # sous-titres cales sur CETTE video (ceux du derush ne tombent plus au bon moment apres les coupes)
+            finale.with_suffix(".srt").write_text(srt, encoding="utf-8")
         racine = _racine(derush.name)
         if ZONES["amonter"].is_dir():
             for f in list(ZONES["amonter"].iterdir()):
@@ -1472,9 +1702,9 @@ def demarre_publication(nom: str) -> tuple[bool, str]:
     pj, info = charge_projet("pretes", nom)
     note_cible = ""
     if pj.get("cible"):
-        garde = sum((x["fin"] - x["debut"]) / x["vitesse"] for x in pj["segments"])
+        garde = duree_montage(pj)
         if garde > pj["cible"] * 1.10 + 5:  # duree visee pas encore appliquee : on l'applique (sur ses coupes a lui)
-            segs = ajuste_auto("pretes", nom, pj["cible"], pj["segments"])
+            segs = ajuste_auto("pretes", nom, pj["cible"] - (garde - duree_montage(dict(pj, accroche=None))), pj["segments"])
             if segs:
                 pj["segments"] = segs
                 sauve_projet("pretes", nom, pj)
@@ -1491,7 +1721,7 @@ def demarre_publication(nom: str) -> tuple[bool, str]:
         travail.update(etat="en_cours", video=f"Version YouTube : {nom}", debut=time.time(),
                        fin=None, code=None, etape=0, lignes=[])
     ZONES["apublier"].mkdir(parents=True, exist_ok=True)
-    threading.Thread(target=_publie, args=(p, *c, finale), daemon=True).start()
+    threading.Thread(target=_publie, args=(p, *c, finale, srt_du_montage("pretes", nom, pj)), daemon=True).start()
     return True, "📤 Je fabrique la version YouTube (avec ton montage), puis je la range dans « À publier »." + note_cible
 
 
@@ -1867,14 +2097,14 @@ def libere_ollama() -> None:
 
 
 def titres_ia(zone: str, nom: str) -> dict:
-    texte = transcription_de(zone, nom)[:6000]
+    texte = texte_pour_titres(zone, nom, 16000)
     if os.environ.get("STUDIO_IA_FAUSSE"):
         return {"ok": True, "titres": ["IL M'A EU 😱", "TOP 1 IMPOSSIBLE", "JE CRAQUE"]}
     consigne = ("Tu aides un jeune youtubeur gaming (chaîne DarkTomato) à écrire le texte de sa miniature. "
                 "Propose 3 textes de miniature en français, 2 à 4 mots chacun, en MAJUSCULES, percutants, sans mentir sur la vidéo, "
                 "sans insulte. Un emoji au plus par texte. Voici ce qu'il dit dans la vidéo :\n" + (texte or "(pas de transcription)"))
     try:
-        corps = {"model": "qwen3.5:9b", "stream": False, "think": False, "options": {"temperature": 0.9},
+        corps = {"model": "qwen3.5:9b", "stream": False, "think": False, "options": {"temperature": 0.9, "num_ctx": 16384},
                  "format": {"type": "object", "properties": {"titres": {"type": "array", "items": {"type": "string"}}},
                             "required": ["titres"]},
                  "messages": [{"role": "user", "content": consigne}]}
@@ -1903,6 +2133,7 @@ def infos_publication(zone: str, nom: str) -> dict | None:
     if not p:
         return None
     racine = _racine(p.name)
+    short = zone == "shorts"
     ia = ZONES["shorts"] / f"{racine}_ia.txt"
     titres, shorts = [], []
     if ia.exists():
@@ -1911,17 +2142,22 @@ def infos_publication(zone: str, nom: str) -> dict | None:
         if len(bloc) == 2:
             titres = [l.strip()[2:].strip() for l in bloc[1].splitlines() if l.strip().startswith("- ")][:3]
         shorts = [x.strip() for x in re.findall(r"Titre : (.+)", texte)][:3]
+        if short:
+            num = re.search(r"_short(\d+)", p.stem)
+            t = re.search(rf"^Short {num[1]}\s*:.*?^\s*Titre : (.+?)$", texte, re.M | re.S) if num else None
+            titres = [t[1].strip()] if t else []
     try:
-        fiche = json.loads(_fichier_publication(racine).read_text(encoding="utf-8"))
+        fiche = json.loads(_fichier_publication(p.stem if short else racine).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         fiche = {}
-    srt = next((f for f in (srt_de(p), ZONES["pretes"] / f"{racine}_derush.srt") if f.exists()), None)
+    srt = srt_de(p)
+    srt = srt if not short and srt.exists() else None   # jamais ceux d'une autre version : ils seraient decales
     minis = sorted((ZONES["pretes"] / "Miniatures").glob(f"{glob.escape(racine)}_miniature*.jpg"),
                    key=lambda f: f.stat().st_mtime, reverse=True)
-    return {"racine": racine, "titres_usine": titres, "titres_shorts": shorts,
+    return {"short": short, "racine": racine, "titres_usine": titres, "titres_shorts": shorts,
             "titre": str(fiche.get("titre") or (titres[0] if titres else ""))[:100],
-            "description": str(fiche.get("description") or DESCRIPTION_MODELE.format(accroche=""))[:5000],
-            "tags": str(fiche.get("tags") or "DarkTomato, gaming, Warzone, Call of Duty, FR")[:500],
+            "description": str(fiche.get("description") or ("#Shorts #gaming #DarkTomato" if short else DESCRIPTION_MODELE.format(accroche="").strip()))[:5000],
+            "tags": str(fiche.get("tags") or "DarkTomato, gaming, FR")[:500],
             "fait": fiche.get("fait") if isinstance(fiche.get("fait"), dict) else {},
             "srt": srt.name if srt else "", "miniatures": [f.name for f in minis[:6]],
             "duree": round(sonde(p)["duree"], 1)}
@@ -1935,7 +2171,7 @@ def sauve_publication(zone: str, nom: str, d: dict) -> bool:
     fiche = {"titre": str(d.get("titre", ""))[:100], "description": str(d.get("description", ""))[:5000],
              "tags": str(d.get("tags", ""))[:500],
              "fait": {k: bool(v) for k, v in list(fait.items())[:10] if re.fullmatch(r"[a-z]{1,12}", str(k))}}
-    f = _fichier_publication(_racine(p.name))
+    f = _fichier_publication(p.stem if zone == "shorts" else _racine(p.name))
     f.parent.mkdir(parents=True, exist_ok=True)
     f.with_suffix(".tmp").write_text(json.dumps(fiche, ensure_ascii=False, indent=1), encoding="utf-8")
     f.with_suffix(".tmp").replace(f)
@@ -1947,7 +2183,7 @@ def montre_publication(zone: str, nom: str, quoi: str) -> bool:
     if not i:
         return False
     if quoi == "srt" and i["srt"]:
-        cible = ZONES["pretes"] / i["srt"]
+        cible = srt_de(chemin_sur(zone, nom))
     elif quoi == "mini" and i["miniatures"]:
         cible = ZONES["pretes"] / "Miniatures" / i["miniatures"][0]
     elif quoi == "video":
@@ -1962,13 +2198,18 @@ def montre_publication(zone: str, nom: str, quoi: str) -> bool:
 
 def textes_publication_ia(zone: str, nom: str) -> dict:
     """Qwen propose titres, accroche de description et tags (Max choisit et corrige)."""
-    texte = transcription_de(zone, nom)[:8000]
+    texte = texte_pour_titres(zone, nom)
     if os.environ.get("STUDIO_IA_FAUSSE"):
         return {"ok": True, "titres": ["Je fais TOP 1 avec un pistolet 😱", "Le pire squad de Warzone", "Ils m'ont trahi..."],
                 "accroche": "Une partie complètement folle sur Warzone !", "tags": "Warzone, TOP 1, DarkTomato"}
-    consigne = ("Tu aides un jeune youtubeur gaming français (chaîne DarkTomato : Call of Duty Warzone, Minecraft) "
-                "à publier sa vidéo. D'après ce qu'il dit dans la vidéo, propose : 3 titres YouTube accrocheurs "
-                "(60 caractères max, 1 emoji au plus, sans mentir sur la vidéo, sans insulte, sans majuscules partout), "
+    if not texte:
+        return {"ok": False, "message": "Pas de sous-titres pour cette vidéo : l'IA ne peut pas savoir ce qui s'y passe."}
+    consigne = ("Tu aides un jeune youtubeur gaming français (chaîne DarkTomato) "
+                + ("à publier un Short (vidéo verticale courte). " if zone == "shorts" else "à publier sa vidéo. ")
+                + "D'après ce qu'il dit, propose : 3 titres YouTube accrocheurs "
+                "(60 caractères max, 1 emoji au plus, sans mentir sur la vidéo, sans insulte, sans majuscules partout). "
+                "Chaque titre promet UN moment précis qui arrive vraiment dans la vidéo, pas une formule vague comme "
+                "« la session la plus folle ». Ne cite un jeu que s'il est nommé dans le texte. Propose aussi "
                 "une accroche de description de 2 phrases, et 8 tags séparés par des virgules. "
                 "N'invente rien qui n'est pas dans la vidéo.\n\nCe qu'il dit :\n" + (texte or "(pas de transcription)"))
     try:
@@ -2278,6 +2519,8 @@ def _deplace(zone: str, nom: str, vers: str) -> bool:
     if (dest / p.name).exists():
         return False
     p.replace(dest / p.name)
+    if p.with_suffix(".srt").exists() and not (dest / p.name).with_suffix(".srt").exists():
+        p.with_suffix(".srt").replace((dest / p.name).with_suffix(".srt"))
     if vers == "apublier":
         menage_caches(_racine(p.name))
     # Le rush suit : en "A publier", il quitte la liste "A monter" ; s'il revient en Montees, il y revient aussi
@@ -2563,9 +2806,19 @@ class Studio(BaseHTTPRequestHandler):
             ch = charge_projet(zone, nom)
             if not ch or not cible:
                 return self._json({"ok": False, "message": "Indique d'abord la durée visée."})
-            segs = valide_projet(pj, ch[1])["segments"] if pj else None
-            r = ajuste_auto(zone, nom, cible, segs)
-            return self._json({"ok": bool(r), "segments": r or []})
+            pj = valide_projet(pj, ch[1]) if pj else ch[0]
+            acc = pj.get("accroche")
+            r = ajuste_auto(zone, nom, max(10, cible - (acc["fin"] - acc["debut"] if acc else 0)), pj["segments"])
+            return self._json({"ok": bool(r), "segments": r or [], "message": "" if r else "Pas de son à analyser dans cette vidéo."})
+
+        if chemin == "/api/accroche":
+            zone, nom = str(donnees.get("zone")), str(donnees.get("nom"))
+            ch = charge_projet(zone, nom)
+            if not ch:
+                return self._json({"ok": False, "message": "Vidéo introuvable."})
+            pj = donnees.get("projet") if isinstance(donnees.get("projet"), dict) else None
+            a = trouve_accroche(zone, nom, valide_projet(pj, ch[1])["segments"] if pj else None)
+            return self._json({"ok": bool(a), "accroche": a, "message": "" if a else "Pas trouvé de bon extrait : choisis un passage toi-même."})
 
         if chemin == "/api/cible":
             nom = str(donnees.get("nom") or "")
@@ -2989,7 +3242,8 @@ function plusTard(){clearTimeout(pubMinut);pubMinut=setTimeout(sauvePub,800)}
 async function copie(id,libelle){const t=$(id).value;try{await navigator.clipboard.writeText(t)}catch(e){$(id).select();document.execCommand("copy")}toast("📋 "+libelle+" copié")}
 function coche(k,b){PUB.fait[k]=b;sauvePub();rendEtapes()}
 const ETAPES=[["video","Vidéo envoyée dans YouTube Studio"],["titre","Titre et description collés"],["mini","Miniature ajoutée"],["srt","Sous-titres importés (Sous-titres > Importer un fichier)"],["verif","Vérifié : public visé, pas d'info perso, musique OK"]];
-function rendEtapes(){$("pEtapes").innerHTML=ETAPES.map(([k,l])=>`<label style="display:block;margin:4px 0"><input type="checkbox" ${PUB.fait[k]?"checked":""} onchange="coche('${k}',this.checked)"> ${l}</label>`).join("")}
+const ETAPES_SHORT=[["video","Short envoyé dans YouTube Studio"],["titre","Titre et description collés"],["associee","Vidéo associée choisie (Détails du Short > Vidéo associée) : elle emmène les gens vers ta vidéo longue"],["verif","Vérifié : public visé, pas d'info perso, musique OK"]];
+function rendEtapes(){$("pEtapes").innerHTML=(PUB.short?ETAPES_SHORT:ETAPES).map(([k,l])=>`<label style="display:block;margin:4px 0"><input type="checkbox" ${PUB.fait[k]?"checked":""} onchange="coche('${k}',this.checked)"> ${l}</label>`).join("")}
 function choixTitre(t){$("pTitre").value=t;$("pNb").textContent=t.length+" / 100";sauvePub()}
 async function iaPub(b){b.disabled=true;b.textContent="⏳ Qwen lit la vidéo…";const r=await post("/api/publication",{zone:PUBZ,nom:PUBN,action:"ia"});b.disabled=false;b.textContent="🤖 Proposer avec l'IA";
  if(!r.ok)return toast(r.message||"Pas de réponse");$("pIdees").innerHTML=r.titres.map(t=>`<button class="petit" onclick='choixTitre(${JSON.stringify(t)})'>${esc(t)}</button>`).join(" ");
@@ -3005,8 +3259,8 @@ function rendPub(){const p=PUB,idees=[...p.titres_usine].map(t=>`<button class="
   <input id="pTags" maxlength="500" value="${esc(p.tags)}" style="width:100%;margin-top:6px" oninput="plusTard()">
   <div style="margin-top:14px"><b>Fichiers à envoyer</b><br>
    <button class="petit" onclick="montrePub('video')">🎬 Montrer la vidéo</button>
-   <button class="petit" onclick="montrePub('mini')" ${p.miniatures.length?"":"disabled title='Fais une miniature dans l’éditeur (bouton Miniature)'"}>🖼 Montrer la miniature${p.miniatures.length?"":" (aucune)"}</button>
-   <button class="petit" onclick="montrePub('srt')" ${p.srt?"":"disabled title='Pas de sous-titres pour cette vidéo'"}>💬 Montrer les sous-titres (.srt)</button></div>
+   ${p.short?"":`<button class="petit" onclick="montrePub('mini')" ${p.miniatures.length?"":"disabled title='Fais une miniature dans l’éditeur (bouton Miniature)'"}>🖼 Montrer la miniature${p.miniatures.length?"":" (aucune)"}</button>
+   <button class="petit" onclick="montrePub('srt')" ${p.srt?"":"disabled title='Pas de sous-titres pour cette vidéo'"}>💬 Montrer les sous-titres (.srt)</button>`}</div>
   <div style="margin-top:14px"><b>Étapes</b><div id="pEtapes"></div></div>
   <div style="margin-top:14px;display:flex;gap:8px"><a href="https://studio.youtube.com" target="_blank" rel="noopener"><button class="go">▶️ Ouvrir YouTube Studio</button></a></div>`;rendEtapes()}
 async function versPublier(z,n,vers){const r=await post("/api/deplacer",{zone:z,nom:n,vers});toast(r.message||(r.ok?(vers==="apublier"?"📤 Rangée dans « À publier »":"↩️ Remise dans Montées"):"Déplacement impossible"));charger()}
@@ -3041,7 +3295,7 @@ function rendreJob(){const j=E.job,st=$("statut");
 function carteVideo(v,z){return`<div class="vid"><video src="${url(z,v.nom)}#t=3" preload="metadata" controls playsinline></video><div class="bas"><div class="nom">${esc(v.nom)}</div>
  <div style="color:var(--doux);font-size:12px;margin-top:2px">${taille(v.taille)} · ${quand(v.date)}</div><div class="boutons">
  <button class="petit go" onclick='edite("${z}",${JSON.stringify(v.nom)})'>✂️ Éditer</button><button class="petit" onclick='ouvrir("${z}",${JSON.stringify(v.nom)})'>Ouvrir</button><button class="petit" onclick='ouvrir("${z}",${JSON.stringify(v.nom)},true)'>📂</button>
- ${z==="apublier"?`<button class="petit go" onclick='preparePub("${z}",${JSON.stringify(v.nom)})'>📋 Préparer la publication</button><button class="petit" onclick='versPublier("${z}",${JSON.stringify(v.nom)},"pretes")'>↩️ Retirer</button>`:`<button class="petit" onclick='versPublier("${z}",${JSON.stringify(v.nom)},"apublier")'>📤 À publier</button>`}
+ ${z==="apublier"?`<button class="petit go" onclick='preparePub("${z}",${JSON.stringify(v.nom)})'>📋 Préparer la publication</button><button class="petit" onclick='versPublier("${z}",${JSON.stringify(v.nom)},"pretes")'>↩️ Retirer</button>`:z==="shorts"?`<button class="petit go" onclick='preparePub("${z}",${JSON.stringify(v.nom)})'>📋 Publier ce Short</button>`:`<button class="petit" onclick='versPublier("${z}",${JSON.stringify(v.nom)},"apublier")'>📤 À publier</button>`}
  <button class="petit" title="Ranger dans un zip" onclick='archiver(${JSON.stringify(v.nom)})'>📦</button></div></div></div>`}
 function rendreContenu(){if(!E)return;$("nP").textContent=E.apublier.length||"";const enCours=E.job.etat==="en_cours";let cle=vue+"|"+enCours+"|"+JSON.stringify(vue==="ia"?E.ia.map(i=>i.nom+i.texte.length):E[vue].map(v=>enCours?v.nom:v.nom+v.date));if(cle===cleContenu)return;cleContenu=cle;
  const c=$("contenu");
@@ -3177,7 +3431,9 @@ text-shadow:0 0 3px #000,1px 1px 0 #000,-1px -1px 0 #000,1px -1px 0 #000,-1px 1p
   <span>Finale</span><b id="dFinale">0:00</b><span class="jauge"><i id="jauge"></i></span>
   <span>visée</span><input id="cible" placeholder="ex. 8 (minutes)" title="Durée finale voulue : 8 = 8 minutes. Les meilleurs moments sont gardés tout de suite (↶ pour annuler)." onchange="changeCible()">
   <button onclick="ajusterIA()" title="Garde les meilleurs moments (son, cris, kills, parole) jusqu'à la durée visée">🎯 Ajuster</button>
+  <button onclick="toutRemettre()" title="Annule toutes les coupes : la vidéo entière revient (effets et textes gardés)">↺</button>
  </div>
+ <button id="btnAcc" onclick="accrocheAuto()" title="Met le meilleur extrait (4 à 10 s) tout au début, avant l'intro, pour donner envie de rester">🎣 Accroche</button>
  <button onclick="effetsAuto()" title="L'IA place toute seule les effets aux meilleurs moments">🪄 Effets auto</button>
  <div style="display:none">
  </div>
@@ -3574,7 +3830,8 @@ function boucle(){const t=v.currentTime,s=morceauA(t);
  requestAnimationFrame(boucle)}
 // ---------- frise
 function echelle(k){pps=Math.max(.05,Math.min(200,pps*k));dessine()}
-function dureeFinale(){return P.segments.reduce((a,s)=>a+(s.fin-s.debut)/s.vitesse,0)}
+function dureeAcc(){return P.accroche?P.accroche.fin-P.accroche.debut:0}
+function dureeFinale(){return P.segments.reduce((a,s)=>a+(s.fin-s.debut)/s.vitesse,0)+dureeAcc()}
 function dessine(){const L=Math.max(I.duree*pps,$("frise").clientWidth),p=$("piste");p.style.width=L+"px";
  const pas=[1,2,5,10,15,30,60,120,300,600,900,1800].find(x=>x*pps>=70)||3600;let regle="";
  for(let t=0;t<=I.duree;t+=pas)regle+=`<span style="left:${t*pps}px">${hms(t)}</span>`;
@@ -3583,6 +3840,8 @@ function dessine(){const L=Math.max(I.duree*pps,$("frise").clientWidth),p=$("pis
   h+=`<div class="morceau ${cl}${i===choisiSeg?" choisi":""}" style="left:${s.debut*pps}px;width:${Math.max(2,(s.fin-s.debut)*pps)}px" onclick="choisitSeg(event,${i})">${s.vitesse!==1?"×"+s.vitesse:""}${i===choisiSeg?`<i class="pg g" title="Tire pour régler le début" onpointerdown="tire(event,'seg','debut')"></i><i class="pg d" title="Tire pour régler la fin" onpointerdown="tire(event,'seg','fin')"></i>`:""}</div>`});
  P.effets.forEach(e=>{const cl=["zoom","texte","sticker","media"].includes(e.type)?e.type:"fx",lib={zoom:"🔍 ×"+(+e.force||1).toFixed(1),texte:esc(e.texte||""),sticker:esc(e.emoji||"✨"),flash:"⚡",tremblement:"📳",glitch:"👾",noir_blanc:"⚫",rage:"😡",explosion:"💥 BOOM",impact:"💢",media:"🖼 "+esc(e.fichier||"")}[e.type];
   h+=`<div class="effet ${cl}${choisi===e.id?" choisi":""}" style="left:${e.debut*pps}px;width:${Math.max(14,e.duree*pps)}px" onclick="choisit(event,'${e.id}')">${lib}${choisi===e.id?`<i class="pg g" title="Tire pour régler le début" onpointerdown="tire(event,'fx','debut')"></i><i class="pg d" title="Tire pour régler la fin" onpointerdown="tire(event,'fx','fin')"></i>`:""}</div>`});
+ if(P.accroche)h+=`<div title="Accroche : cet extrait ouvre la vidéo. Clique pour le revoir." onclick="event.stopPropagation();voirAcc()" style="position:absolute;top:22px;height:7px;border-radius:4px;background:var(--jaune);cursor:pointer;z-index:3;left:${P.accroche.debut*pps}px;width:${Math.max(8,dureeAcc()*pps)}px"></div>`;
+ $("btnAcc").innerHTML=P.accroche?"🎣 "+hms(P.accroche.debut)+" ✕":"🎣 Accroche";$("btnAcc").title=P.accroche?"Cet extrait de "+Math.round(dureeAcc())+" s ouvre la vidéo. Clique pour l'enlever.":"Met le meilleur extrait (4 à 10 s) tout au début, avant l'intro, pour donner envie de rester";
  ST.forEach((x,i)=>{h+=`<div class="effet st" style="left:${x.debut*pps}px;width:${Math.max(6,(x.fin-x.debut)*pps)}px" title="${esc(x.texte)}" onclick="event.stopPropagation();v.currentTime=${x.debut};onglet2('ST');const e=document.querySelector('#stl${i} textarea');if(e)e.focus()">${esc(x.texte)}</div>`});
  (P.pistes||[]).forEach((r,i)=>{h+=`<div class="voie" style="top:${164+i*44}px;width:${L}px"><span class="etiq">🔊 ${i+1} · ${nomPiste(i)}${r.muet?" (muet)":""}</span><canvas id="onde${i}"></canvas></div>`});
  h+=`<div class="tete" id="tete"></div>`;p.innerHTML=h;$("frise").style.height=(164+44*(P.pistes||[]).length+6)+"px";dessineOndes(L);rendPistes();
@@ -3609,7 +3868,7 @@ function debutEffetIci(){const e=P.effets.find(x=>x.id===choisi);if(!e)return;co
 function choisit(ev,id){ev.stopPropagation();if(tirage.fini>Date.now()-250)return;choisi=id;choisiSeg=-1;v.currentTime=tempsA(ev.clientX);dessine()}
 function panneau(){const p=$("panneau"),e=P.effets.find(x=>x.id===choisi),sg=P.segments[choisiSeg];
  if(!e&&sg){p.classList.add("vu");p.innerHTML=`<b>🎬 Passage</b> ${hms(sg.debut,1)} → ${hms(sg.fin,1)} · vitesse <select onchange="const s=P.segments[choisiSeg];modifie(()=>{s.vitesse=+this.value})">${[0.25,0.5,0.75,1,1.5,2,3,4].map(x=>`<option value="${x}" ${x===sg.vitesse?"selected":""}>×${x}</option>`).join("")}</select>
-  <span style="color:var(--doux)">tire les bords blancs, ou place la tête de lecture (clic sur la règle) puis</span> <button onclick="calerSeg('debut')">⏱ Début ici</button><button onclick="calerSeg('fin')">⏱ Fin ici</button><button onclick="const i=choisiSeg;modifie(()=>{P.segments.splice(i,1)});choisiSeg=-1;dessine()">🗑 Couper ce passage</button>`;return}
+  <span style="color:var(--doux)">tire les bords blancs, ou place la tête de lecture (clic sur la règle) puis</span> <button onclick="calerSeg('debut')">⏱ Début ici</button><button onclick="calerSeg('fin')">⏱ Fin ici</button><button onclick="const i=choisiSeg;modifie(()=>{P.segments.splice(i,1)});choisiSeg=-1;dessine()">🗑 Couper ce passage</button><button onclick="segEnAcc()" title="Cet extrait ouvrira la vidéo (1 à 20 s)">🎣 En accroche</button>`;return}
  if(!e){p.classList.remove("vu");p.innerHTML="👆 Clique un élément sur la frise ou sur la vidéo pour le régler · glisse-le sur la vidéo pour le placer";return}p.classList.add("vu");
  const noms={media:"🖼 Mème",explosion:"💥 Explosion",impact:"💢 Impact",zoom:"🔍 Zoom",texte:"🅣 Texte",sticker:"😂 Emoji 3D",flash:"⚡ Flash",tremblement:"📳 Tremblement",glitch:"👾 Glitch",noir_blanc:"⚫ Noir et blanc",rage:"😡 Rage"};
  let h=`<b>${noms[e.type]}</b> à ${hms(e.debut,1)} · durée <input type="number" step="0.5" min="0.3" max="20" value="${e.duree}" onchange="regle('duree',+this.value)"> s`;
@@ -3641,9 +3900,18 @@ function litCible(x){x=String(x||"").trim().replace(",",".");if(!x)return 0;if(/
 async function changeCible(){const c=litCible($("cible").value);if(isNaN(c)||(c&&c<10))return toast("Écris la durée voulue, par ex. 8 ou 8:00 (= 8 minutes)");
  modifie(()=>{P.cible=c});if(!c)return toast("Durée visée retirée");$("cible").value=hms(c);
  if(dureeFinale()>c+2)await ajusterIA();else toast(`🎯 Durée visée ${hms(c)} : la vidéo fait déjà ${hms(dureeFinale())}`)}
+function toutRemettre(){modifie(()=>{P.segments=[{debut:0,fin:I.duree,vitesse:1}];P.cible=0});$("cible").value="";toast("↺ Vidéo entière remise. Tape la durée voulue pour refaire la coupe (↶ pour annuler)")}
+let finAcc=0;
+function voirAcc(){if(!P.accroche)return;v.currentTime=P.accroche.debut;finAcc=P.accroche.fin;v.play()}
+v.addEventListener("timeupdate",()=>{if(finAcc&&v.currentTime>=finAcc){finAcc=0;v.pause()}});
+async function accrocheAuto(){if(P.accroche){modifie(()=>{P.accroche=null});return toast("🎣 Accroche enlevée")}
+ $("btnAcc").disabled=true;toast("🎣 Je cherche le meilleur extrait…");const r=await post("/api/accroche",{zone:ZONE,nom:NOM,projet:P});$("btnAcc").disabled=false;
+ if(!r.ok)return toast(r.message||"Rien trouvé");modifie(()=>{P.accroche=r.accroche});voirAcc();toast("🎣 Cet extrait ouvrira ta vidéo. Pas le bon ? Choisis un passage, puis « En accroche »")}
+function segEnAcc(){const s=P.segments[choisiSeg];if(!s)return;const d=s.fin-s.debut;if(d<1||d>20)return toast("Une accroche dure de 1 à 20 s : coupe d'abord un petit passage (touche S)");
+ modifie(()=>{P.accroche={debut:s.debut,fin:s.fin}});voirAcc();toast("🎣 Ce passage ouvrira la vidéo")}
 async function ajusterIA(){if(!P.cible)return toast("Indique d'abord la durée visée");
  const r=await post("/api/ajuster",{zone:ZONE,nom:NOM,cible:P.cible,projet:P});if(!r.ok||!r.segments.length)return toast(r.message||"Rien à couper");
- modifie(()=>{P.segments=r.segments});toast(`🎯 Ramenée à ${hms(dureeFinale())} : les meilleurs moments au son sont gardés (↶ pour annuler)`)}
+ modifie(()=>{P.segments=r.segments});toast(`🎯 Ramenée à ${hms(dureeFinale())} : des moments entiers, là où tu réagis le plus (↶ pour annuler)`)}
 // ---------- IA
 function bulle(cl,html){const d=document.createElement("div");d.className="msg "+cl;d.innerHTML=html;$("fil").appendChild(d);$("fil").scrollTop=1e9;return d}
 function suggere(t){$("question").value=t;$("question").focus()}

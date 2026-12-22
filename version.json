@@ -1,10 +1,10 @@
 {
- "version": "2026-12-22d",
- "notes": "Durée visée enfin respectée (8 = 8 minutes, appliquée tout de suite et à la publication) + correction de l'export sans intro",
+ "version": "2026-12-22e",
+ "notes": "La durée visée garde des moments entiers (fini les coupes toutes les 4 s) + bouton 🎣 Accroche + publier un Short + titres tirés de toute la vidéo",
  "fichiers": {
   "studio.py": {
-   "sha256": "a1942f96235d81d0a2adc064edda586aa84ef681cd9ba1c8e0bfcc127cae7ba0",
-   "taille": 252193
+   "sha256": "4249d04d135a20e19c0f45931f740cab6c623237ba75ac1ad97829787e57e39a",
+   "taille": 266999
   },
   "emoji3d.json": {
    "sha256": "9d26907c9fa4351317d15ab5fa7abb5ad593632550f1582a8175d4bac954ea4c",
